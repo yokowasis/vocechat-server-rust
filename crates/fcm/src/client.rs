@@ -77,6 +77,19 @@ impl FcmClient {
         Ok(token)
     }
 
+    async fn access_token(&self) -> Result<String> {
+        let mut token = self.token.lock().await;
+        match &*token {
+            Some(token) if !token.has_expired() => Ok(token.as_str().to_string()),
+            _ => {
+                let refreshed = self.refresh_token().await?;
+                let value = refreshed.as_str().to_string();
+                *token = Some(refreshed);
+                Ok(value)
+            }
+        }
+    }
+
     pub async fn send(
         &self,
         device_token: &str,
@@ -84,13 +97,7 @@ impl FcmClient {
         message: &str,
         data: &impl Serialize,
     ) -> Result<()> {
-        let token = loop {
-            let mut token = self.token.lock().await;
-            match &*token {
-                Some(token) if !token.has_expired() => break token.as_str().to_string(),
-                _ => *token = Some(self.refresh_token().await?),
-            }
-        };
+        let token = self.access_token().await?;
 
         let url = format!(
             "https://fcm.googleapis.com/v1/projects/{}/messages:send",
@@ -116,6 +123,35 @@ impl FcmClient {
             .error_for_status()?;
         Ok(())
     }
+
+    /// Send a high-priority data-only message for an incoming VoceChat call.
+    /// Android handles these in its native FirebaseMessagingService so ringing
+    /// can begin even when the Capacitor WebView is not running.
+    pub async fn send_call_data(&self, device_token: &str, data: &impl Serialize) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "https://fcm.googleapis.com/v1/projects/{}/messages:send",
+            self.credentials.project_id
+        );
+
+        self.client
+            .post(url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "message": {
+                    "token": device_token,
+                    "data": data,
+                    "android": {
+                        "priority": "HIGH",
+                        "ttl": "30s"
+                    }
+                }
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -129,8 +165,7 @@ mod tests {
         let credentials = ApplicationCredentials {
             project_id: "Your project".to_string(),
             private_key: "Your key".to_string(),
-            client_email: "Your client email"
-                .to_string(),
+            client_email: "Your client email".to_string(),
             token_uri: "https://oauth2.googleapis.com/token".to_string(),
         };
 

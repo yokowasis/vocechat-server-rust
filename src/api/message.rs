@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use itertools::Itertools;
 use poem::{
     error::{BadRequest, InternalServerError},
     http::StatusCode,
@@ -230,6 +229,39 @@ impl ChatMessagePayload {
             _ => None,
         }
     }
+
+    fn vocespace_invite_url(&self) -> Option<&str> {
+        let content = match &self.detail {
+            MessageDetail::Normal(MessageNormal { content, .. })
+            | MessageDetail::Reply(MessageReply { content, .. }) => &content.content,
+            MessageDetail::Reaction(_) => return None,
+        };
+        parse_vocespace_invite_url(content)
+    }
+}
+
+fn parse_vocespace_invite_url(content: &str) -> Option<&str> {
+    const PREFIX: &str = "Join Vocespace Meeting:";
+    let prefix = content.get(..PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+
+    let url = content
+        .get(PREFIX.len()..)?
+        .trim_start()
+        .split_whitespace()
+        .next()?;
+    if !url.starts_with("https://") || url.len() > 2048 {
+        return None;
+    }
+    if url
+        .bytes()
+        .any(|byte| byte <= 0x20 || byte == b'"' || byte == b'<' || byte == b'>')
+    {
+        return None;
+    }
+    Some(url)
 }
 
 /// Merged chat message payload
@@ -792,6 +824,8 @@ pub async fn send_message(state: &State, mut payload: ChatMessagePayload) -> poe
 
     // do send
     let from_uid = payload.from_uid;
+    let call_url = payload.vocespace_invite_url().map(str::to_string);
+    let call_created_at = payload.created_at.timestamp_millis();
     let mid = match payload.target {
         MessageTarget::User(MessageTargetUser { uid }) => {
             // send notify
@@ -803,15 +837,24 @@ pub async fn send_message(state: &State, mut payload: ChatMessagePayload) -> poe
                             None => return Err(Error::from_status(StatusCode::NOT_FOUND)),
                         };
 
-                        let notify_tokens = if !target_user.is_user_muted(payload.from_uid) {
-                            target_user
-                                .devices
-                                .values()
-                                .filter_map(|device| device.device_token.clone())
-                                .collect_vec()
-                        } else {
-                            vec![]
-                        };
+                        let mut notify_tokens = Vec::new();
+                        let mut call_tokens = Vec::new();
+                        if !target_user.is_user_muted(payload.from_uid) {
+                            for (device_id, device) in &target_user.devices {
+                                if let Some(device_token) = &device.device_token {
+                                    if device_id.starts_with("android:") && call_url.is_some() {
+                                        call_tokens.push(device_token.clone());
+                                    } else {
+                                        notify_tokens.push(device_token.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if call_url.is_some() {
+                            call_tokens.sort();
+                            call_tokens.dedup();
+                            notify_tokens.retain(|token| !call_tokens.contains(token));
+                        }
 
                         let key_config = state.key_config.read().await;
                         let data = serde_json::json!({
@@ -820,14 +863,50 @@ pub async fn send_message(state: &State, mut payload: ChatMessagePayload) -> poe
                             "vocechat_to_uid": uid.to_string(),
                         });
 
-                        send_notify(
-                            state.clone(),
-                            notify_tokens,
-                            user.name.clone(),
-                            notify_message,
-                            data,
-                        )
-                        .await;
+                        if let Some(call_url) = call_url.as_deref() {
+                            if call_tokens.is_empty() {
+                                // No native app token is registered; preserve the regular
+                                // notification so web clients still receive the invite.
+                                send_notify(
+                                    state.clone(),
+                                    notify_tokens,
+                                    user.name.clone(),
+                                    notify_message,
+                                    data,
+                                )
+                                .await;
+                            } else {
+                                send_notify(
+                                    state.clone(),
+                                    notify_tokens,
+                                    user.name.clone(),
+                                    notify_message,
+                                    data.clone(),
+                                )
+                                .await;
+                                let call_data = serde_json::json!({
+                                    "vocechat_server_id": &key_config.server_id,
+                                    "vocechat_from_uid": from_uid.to_string(),
+                                    "vocechat_to_uid": uid.to_string(),
+                                    "vocechat_call_url": call_url,
+                                    "vocechat_call_context": "dm",
+                                    // On the recipient device, the DM peer is the caller.
+                                    "vocechat_call_target_id": from_uid.to_string(),
+                                    "vocechat_call_caller_name": user.name.clone(),
+                                    "vocechat_call_created_at": call_created_at.to_string(),
+                                });
+                                send_call_notify(state.clone(), call_tokens, call_data).await;
+                            }
+                        } else {
+                            send_notify(
+                                state.clone(),
+                                notify_tokens,
+                                user.name.clone(),
+                                notify_message,
+                                data,
+                            )
+                            .await;
+                        }
                     }
                 }
             };
@@ -877,37 +956,79 @@ pub async fn send_message(state: &State, mut payload: ChatMessagePayload) -> poe
                         "vocechat_to_gid": gid.to_string(),
                     });
 
-                    let notify_tokens = target_users
-                        .iter()
-                        .filter_map(|uid| match cache.users.get(uid) {
-                            Some(user) if *uid != payload.from_uid => {
-                                if user.status != UserStatus::Normal {
-                                    return None;
-                                }
-
-                                if mentions.contains(uid) || !user.is_group_muted(gid) {
-                                    Some(
-                                        user.devices
-                                            .values()
-                                            .filter_map(|device| device.device_token.clone()),
-                                    )
+                    let mut notify_tokens = Vec::new();
+                    let mut call_tokens = Vec::new();
+                    for target_uid in &target_users {
+                        if *target_uid == payload.from_uid {
+                            continue;
+                        }
+                        let target_user = match cache.users.get(target_uid) {
+                            Some(target_user) if target_user.status == UserStatus::Normal => {
+                                target_user
+                            }
+                            _ => continue,
+                        };
+                        if !mentions.contains(target_uid) && target_user.is_group_muted(gid) {
+                            continue;
+                        }
+                        for (device_id, device) in &target_user.devices {
+                            if let Some(device_token) = &device.device_token {
+                                if device_id.starts_with("android:") && call_url.is_some() {
+                                    call_tokens.push(device_token.clone());
                                 } else {
-                                    None
+                                    notify_tokens.push(device_token.clone());
                                 }
                             }
-                            _ => None,
-                        })
-                        .flatten()
-                        .collect::<Vec<_>>();
+                        }
+                    }
+                    if call_url.is_some() {
+                        call_tokens.sort();
+                        call_tokens.dedup();
+                        notify_tokens.retain(|token| !call_tokens.contains(token));
+                    }
 
-                    send_notify(
-                        state.clone(),
-                        notify_tokens,
-                        group.name.clone(),
-                        format!("{}: {}", user.name, notify_message),
-                        data,
-                    )
-                    .await;
+                    let message = format!("{}: {}", user.name, notify_message);
+                    if let Some(call_url) = call_url.as_deref() {
+                        if call_tokens.is_empty() {
+                            send_notify(
+                                state.clone(),
+                                notify_tokens,
+                                group.name.clone(),
+                                message,
+                                data,
+                            )
+                            .await;
+                        } else {
+                            send_notify(
+                                state.clone(),
+                                notify_tokens,
+                                group.name.clone(),
+                                message,
+                                data.clone(),
+                            )
+                            .await;
+                            let call_data = serde_json::json!({
+                                "vocechat_server_id": &key_config.server_id,
+                                "vocechat_from_uid": from_uid.to_string(),
+                                "vocechat_to_gid": gid.to_string(),
+                                "vocechat_call_url": call_url,
+                                "vocechat_call_context": "channel",
+                                "vocechat_call_target_id": gid.to_string(),
+                                "vocechat_call_caller_name": user.name.clone(),
+                                "vocechat_call_created_at": call_created_at.to_string(),
+                            });
+                            send_call_notify(state.clone(), call_tokens, call_data).await;
+                        }
+                    } else {
+                        send_notify(
+                            state.clone(),
+                            notify_tokens,
+                            group.name.clone(),
+                            message,
+                            data,
+                        )
+                        .await;
+                    }
                 }
             }
 
@@ -978,6 +1099,44 @@ async fn send_notify(
     }
 }
 
+async fn send_call_notify(
+    state: State,
+    notify_tokens: Vec<String>,
+    data: impl Serialize + Send + Sync + 'static,
+) {
+    let notify_start_time = Instant::now();
+    if notify_tokens.is_empty() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        if let Some(fcm_client) = state.get_dynamic_config_instance::<FcmConfig>().await {
+            for token in notify_tokens {
+                if state.invalid_device_tokens.lock().contains(&token) {
+                    continue;
+                }
+                if Instant::now() - notify_start_time > Duration::from_secs(60) {
+                    break;
+                }
+
+                if let Err(err) = fcm_client.send_call_data(&token, &data).await {
+                    if let Some(req_err) = err.downcast_ref::<reqwest::Error>() {
+                        if let Some(StatusCode::BAD_REQUEST) = req_err.status() {
+                            state.invalid_device_tokens.lock().insert(token);
+                            continue;
+                        }
+                    }
+                    tracing::error!(
+                        device_token = token.as_str(),
+                        error = %err,
+                        "failed to send incoming call with firebase",
+                    );
+                }
+            }
+        }
+    });
+}
+
 pub fn parse_properties_from_base64(s: Option<impl AsRef<str>>) -> Option<HashMap<String, Value>> {
     s.and_then(|s| {
         base64::decode(s.as_ref())
@@ -1015,5 +1174,26 @@ mod tests {
         check_like_emoji("❤️", true);
         check_like_emoji("😄", true);
         check_like_emoji("😄❤️", false);
+    }
+
+    #[test]
+    fn parse_vocespace_call_invite() {
+        assert_eq!(
+            parse_vocespace_invite_url(
+                "Join Vocespace Meeting: https://space.example.com/dm_42_room"
+            ),
+            Some("https://space.example.com/dm_42_room")
+        );
+        assert_eq!(
+            parse_vocespace_invite_url(
+                "join vocespace meeting: https://space.example.com/channel_5_room"
+            ),
+            Some("https://space.example.com/channel_5_room")
+        );
+        assert_eq!(
+            parse_vocespace_invite_url("Join Vocespace Meeting: javascript:alert(1)"),
+            None
+        );
+        assert_eq!(parse_vocespace_invite_url("not a call invite"), None);
     }
 }
